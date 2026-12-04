@@ -1,0 +1,6 @@
+.env
+*.exe
+*.pcap
+*.pcapng
+dump/
+terraria-proxy
