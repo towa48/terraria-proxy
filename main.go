@@ -6,7 +6,6 @@ import (
 	"errors"
 	"flag"
 	"fmt"
-	"io"
 	"log"
 	"net"
 	"os"
@@ -234,27 +233,6 @@ func (d *pcapDump) record(packet []byte) error {
 	return err
 }
 
-func (d *pcapDump) recordTCP(src, dst net.Addr, payload []byte) error {
-	srcIP, srcPort, ok := tcpEndpoint(src)
-	if !ok {
-		return nil
-	}
-	dstIP, dstPort, ok := tcpEndpoint(dst)
-	if !ok {
-		return nil
-	}
-	packet := makeIPv4Packet(6, srcIP, dstIP, 20+len(payload))
-	tcp := packet[20:]
-	binary.BigEndian.PutUint16(tcp[0:2], srcPort)
-	binary.BigEndian.PutUint16(tcp[2:4], dstPort)
-	tcp[12] = 0x50
-	tcp[13] = 0x18
-	binary.BigEndian.PutUint16(tcp[14:16], 65535)
-	copy(tcp[20:], payload)
-	binary.BigEndian.PutUint16(tcp[16:18], transportChecksum(packet[12:20], packet[20:], 6))
-	return d.record(packet)
-}
-
 func (d *pcapDump) recordUDP(src, dst net.Addr, payload []byte) error {
 	srcIP, srcPort, ok := udpEndpoint(src)
 	if !ok {
@@ -272,14 +250,6 @@ func (d *pcapDump) recordUDP(src, dst net.Addr, payload []byte) error {
 	copy(udp[8:], payload)
 	binary.BigEndian.PutUint16(udp[6:8], transportChecksum(packet[12:20], udp, 17))
 	return d.record(packet)
-}
-
-func tcpEndpoint(address net.Addr) (net.IP, uint16, bool) {
-	tcp, ok := address.(*net.TCPAddr)
-	if !ok || tcp.IP.To4() == nil {
-		return nil, 0, false
-	}
-	return tcp.IP.To4(), uint16(tcp.Port), true
 }
 
 func udpEndpoint(address net.Addr) (net.IP, uint16, bool) {
@@ -336,15 +306,16 @@ func main() {
 	}
 
 	var (
-		listen        = flag.String("listen", envString("TERRARIA_LISTEN", ":7777"), "TCP address exposed to Terraria clients")
-		upstream      = flag.String("upstream", envString("TERRARIA_UPSTREAM", ""), "TShock/another Terraria server address, for example 127.0.0.1:7778")
+		listen        = flag.String("listen", envString("TERRARIA_LISTEN", ":7777"), "UDP address exposed to Terraria clients")
+		upstream      = flag.String("upstream", envString("TERRARIA_UPSTREAM", ""), "UDP Terraria server address, for example 127.0.0.1:7778")
 		name          = flag.String("name", envString("TERRARIA_NAME", "Terraria server"), "name used in LAN advertisements")
 		advertiseIP   = flag.String("advertise-ip", envString("TERRARIA_ADVERTISE_IP", ""), "IPv4 address included in advertisements; detected when empty")
 		discovery     = flag.Bool("discovery", envBool("TERRARIA_DISCOVERY", true), "send the proxy's documented UDP LAN beacon")
 		discoveryPort = flag.Int("discovery-port", envInt("TERRARIA_DISCOVERY_PORT", 8888), "UDP port used by console LAN discovery")
 		interval      = flag.Duration("discovery-interval", envDuration("TERRARIA_DISCOVERY_INTERVAL", time.Second), "LAN beacon interval")
-		pcapEnabled   = flag.Bool("pcap", envBool("PCAP", false), "write TCP/UDP traffic to a pcap file")
+		pcapEnabled   = flag.Bool("pcap", envBool("PCAP", false), "write UDP traffic to a pcap file")
 		pcapPath      = flag.String("pcap-file", envString("PCAP_FILE", ""), "pcap output path; defaults to terraria-<timestamp>.pcap")
+		sessionTTL    = flag.Duration("udp-session-timeout", envDuration("TERRARIA_UDP_SESSION_TIMEOUT", 30*time.Second), "remove inactive UDP sessions after this duration")
 	)
 	flag.Parse()
 
@@ -391,11 +362,10 @@ func main() {
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 
-	ln, err := net.Listen("tcp", *listen)
+	listenAddr, err := net.ResolveUDPAddr("udp4", *listen)
 	if err != nil {
-		log.Fatalf("listen on %s: %v", *listen, err)
+		log.Fatalf("invalid -listen: %v", err)
 	}
-	defer ln.Close()
 
 	var wg sync.WaitGroup
 	if *discovery {
@@ -408,82 +378,147 @@ func main() {
 		}()
 	}
 
+	wg.Add(1)
 	go func() {
-		<-ctx.Done()
-		_ = ln.Close()
+		defer wg.Done()
+		if err := udpProxy(ctx, listenAddr, *upstream, *sessionTTL, dump); err != nil && !errors.Is(err, context.Canceled) {
+			log.Printf("UDP proxy stopped: %v", err)
+		}
 	}()
 
-	log.Printf("proxy listening on %s, forwarding to %s", *listen, *upstream)
-	for {
-		client, err := ln.Accept()
-		if err != nil {
-			if ctx.Err() != nil {
-				break
-			}
-			log.Printf("accept: %v", err)
-			continue
-		}
-		log.Printf("TCP client connected from %s to %s", client.RemoteAddr(), client.LocalAddr())
-		wg.Add(1)
-		go func() {
-			defer wg.Done()
-			if err := proxy(ctx, client, *upstream, dump); err != nil {
-				log.Printf("%s: %v", client.RemoteAddr(), err)
-			}
-		}()
-	}
+	log.Printf("UDP proxy listening on %s, forwarding to %s", listenAddr, *upstream)
+	<-ctx.Done()
 	wg.Wait()
 }
 
-func proxy(ctx context.Context, client net.Conn, upstream string, dump *pcapDump) error {
-	defer client.Close()
-	server, err := net.Dial("tcp", upstream)
-	if err != nil {
-		return fmt.Errorf("connect upstream: %w", err)
-	}
-	defer server.Close()
-
-	errs := make(chan error, 2)
-	go copyDirection(errs, server, client, dump)
-	go copyDirection(errs, client, server, dump)
-	go func() {
-		<-ctx.Done()
-		_ = client.Close()
-		_ = server.Close()
-	}()
-	firstErr := <-errs
-	secondErr := <-errs
-	if firstErr != nil {
-		return firstErr
-	}
-	return secondErr
+type udpSession struct {
+	mu       sync.Mutex
+	client   *net.UDPAddr
+	upstream *net.UDPConn
+	lastSeen time.Time
 }
 
-func copyDirection(errs chan<- error, dst, src net.Conn, dump *pcapDump) {
-	buffer := make([]byte, 32*1024)
+func (s *udpSession) touch() {
+	s.mu.Lock()
+	s.lastSeen = time.Now()
+	s.mu.Unlock()
+}
+
+func (s *udpSession) expired(now time.Time, idleTimeout time.Duration) bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return now.Sub(s.lastSeen) > idleTimeout
+}
+
+func udpProxy(ctx context.Context, listenAddr *net.UDPAddr, upstream string, idleTimeout time.Duration, dump *pcapDump) error {
+	if idleTimeout <= 0 {
+		return errors.New("UDP session timeout must be positive")
+	}
+	upstreamAddr, err := net.ResolveUDPAddr("udp4", upstream)
+	if err != nil {
+		return fmt.Errorf("resolve UDP upstream %q: %w", upstream, err)
+	}
+
+	listener, err := net.ListenUDP("udp4", listenAddr)
+	if err != nil {
+		return fmt.Errorf("listen for UDP clients on %s: %w", listenAddr, err)
+	}
+	defer listener.Close()
+
+	sessions := make(map[string]*udpSession)
+	defer func() {
+		for key, session := range sessions {
+			if err := session.upstream.Close(); err != nil {
+				log.Printf("close UDP session %s: %v", key, err)
+			}
+		}
+	}()
+
+	buffer := make([]byte, 64*1024)
 	for {
-		read, readErr := src.Read(buffer)
-		if read > 0 {
-			if _, err := dst.Write(buffer[:read]); err != nil {
-				errs <- err
+		_ = listener.SetReadDeadline(time.Now().Add(time.Second))
+		read, client, err := listener.ReadFromUDP(buffer)
+		if err != nil {
+			if errors.Is(err, net.ErrClosed) || ctx.Err() != nil {
+				return ctx.Err()
+			}
+			if netErr, ok := err.(net.Error); ok && netErr.Timeout() {
+				removeExpiredUDPSessions(sessions, idleTimeout)
+				continue
+			}
+			return fmt.Errorf("read UDP client packet: %w", err)
+		}
+
+		key := client.String()
+		session, ok := sessions[key]
+		if !ok {
+			upstreamConn, dialErr := net.DialUDP("udp4", nil, upstreamAddr)
+			if dialErr != nil {
+				log.Printf("connect UDP upstream for %s: %v", client, dialErr)
+				continue
+			}
+			session = &udpSession{client: client, upstream: upstreamConn, lastSeen: time.Now()}
+			sessions[key] = session
+			log.Printf("UDP client connected from %s to %s", client, listenAddr)
+			go forwardUDPPackets(ctx, listener, session, idleTimeout, dump)
+		}
+		session.touch()
+		if _, err := session.upstream.Write(buffer[:read]); err != nil {
+			log.Printf("forward UDP packet from %s: %v", client, err)
+			delete(sessions, key)
+			_ = session.upstream.Close()
+			continue
+		}
+		if dump != nil {
+			if err := dump.recordUDP(client, session.upstream.LocalAddr(), buffer[:read]); err != nil {
+				log.Printf("write UDP pcap record: %v", err)
+			}
+		}
+	}
+}
+
+func forwardUDPPackets(ctx context.Context, listener *net.UDPConn, session *udpSession, idleTimeout time.Duration, dump *pcapDump) {
+	buffer := make([]byte, 64*1024)
+	for {
+		_ = session.upstream.SetReadDeadline(time.Now().Add(time.Second))
+		read, err := session.upstream.Read(buffer)
+		if err != nil {
+			if ctx.Err() != nil || errors.Is(err, net.ErrClosed) {
 				return
 			}
-			if dump != nil {
-				if err := dump.recordTCP(src.RemoteAddr(), dst.RemoteAddr(), buffer[:read]); err != nil {
-					log.Printf("write TCP pcap record: %v", err)
+			if netErr, ok := err.(net.Error); ok && netErr.Timeout() {
+				if session.expired(time.Now(), idleTimeout) {
+					return
 				}
+				continue
 			}
-		}
-		if readErr != nil {
-			if readErr == io.EOF {
-				readErr = nil
-			}
-			if tcp, ok := dst.(*net.TCPConn); ok {
-				_ = tcp.CloseWrite()
-			}
-			errs <- readErr
+			log.Printf("read UDP upstream for %s: %v", session.client, err)
 			return
 		}
+		if _, err := listener.WriteToUDP(buffer[:read], session.client); err != nil {
+			log.Printf("forward UDP packet to %s: %v", session.client, err)
+			return
+		}
+		session.touch()
+		if dump != nil {
+			if err := dump.recordUDP(session.upstream.LocalAddr(), session.client, buffer[:read]); err != nil {
+				log.Printf("write UDP pcap record: %v", err)
+			}
+		}
+	}
+}
+
+func removeExpiredUDPSessions(sessions map[string]*udpSession, idleTimeout time.Duration) {
+	now := time.Now()
+	for key, session := range sessions {
+		if !session.expired(now, idleTimeout) {
+			continue
+		}
+		if err := session.upstream.Close(); err != nil {
+			log.Printf("close expired UDP session %s: %v", key, err)
+		}
+		delete(sessions, key)
+		log.Printf("UDP client session expired: %s", session.client)
 	}
 }
 

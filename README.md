@@ -1,22 +1,38 @@
-# Terraria TCP reverse proxy
+# Terraria UDP reverse proxy
 
-This is a transparent reverse proxy for a Terraria/TShock server. It accepts
-Terraria's TCP connections on one address and forwards bytes unchanged to an
-upstream server.
+This is a UDP-only reverse proxy for Terraria console clients. It accepts
+Terraria UDP datagrams on one address and forwards them unchanged to an
+upstream Terraria/TShock UDP server. Each client endpoint receives its own
+upstream UDP session, so replies are routed back to the correct console.
 
 ## Protocol details
 
-Terraria gameplay uses TCP (normally port `7777`), and TShock's `Broadcast` is
-an in-game message broadcast to connected players. The PC version does not
-need a LAN server-browser packet, but the Switch/Xbox/PlayStation LAN mode
-expects Terraria's binary LAN beacon.
+The console capture used for this project contains gameplay traffic on UDP
+port `7777`. The proxy therefore uses UDP `7777` for gameplay and UDP `8888`
+for LAN discovery. The PC version does not need a LAN server-browser packet,
+but the Switch/Xbox/PlayStation LAN mode expects Terraria's binary LAN beacon.
 
-For Switch/Xbox/PlayStation LAN mode, the proxy emits the Terraria 1.4.4
+## Terraria 1.4.6 crossplay sockets
+
+Starting with Terraria 1.4.6, when crossplay is enabled, `Terraria.exe`
+opens two gameplay sockets on port `7777`:
+
+* **TCP `7777`** — for classic PC clients and local connections from the host
+  itself, such as `127.0.0.1:7777`.
+* **UDP `7777`** — for cross-platform clients, including Nintendo Switch,
+  Xbox, PlayStation, iOS, and Android.
+
+This proxy forwards the second path: cross-platform Terraria gameplay is
+received on UDP `7777` and relayed to the upstream Terraria server over UDP.
+The TCP socket belongs to the classic PC-client path and is not proxied by this
+UDP-only implementation.
+
+For Switch/Xbox/PlayStation LAN mode, the proxy emits the Terraria 1.4.6
 binary LAN beacon on UDP port `8888`. The beacon contains the advertised world
-name and the TCP port. It is sent to the directed broadcast address of every
-active IPv4 network interface, so a console on the same Wi-Fi network can list
-the proxy as a local PC-hosted server. UDP broadcast can still be blocked by
-Windows Firewall or Wi-Fi client isolation.
+name and the UDP gameplay port. It is sent to the directed broadcast address
+of every active IPv4 network interface, so a console on the same Wi-Fi network
+can list the proxy as a local PC-hosted server. UDP broadcast can still be
+blocked by Windows Firewall or Wi-Fi client isolation.
 
 ## Configuration and run
 
@@ -52,7 +68,7 @@ go run . -upstream 127.0.0.1:7778 -name "My Terraria server"
 Supported variables:
 
 * `TERRARIA_UPSTREAM` — required upstream server address.
-* `TERRARIA_LISTEN` — default `:7777`.
+* `TERRARIA_LISTEN` — UDP listener, default `:7777`.
 * `TERRARIA_NAME` — default `Terraria server`.
 * `TERRARIA_ADVERTISE_IP` — advertised IPv4 address.
 * `TERRARIA_DISCOVERY` — `true`/`false`, default `true`.
@@ -61,20 +77,23 @@ Supported variables:
 * `PCAP` — `true` enables packet capture.
 * `PCAP_FILE` — optional output path; default
   `dump/terraria-YYYYMMDD-HHMMSS.pcap`.
+* `TERRARIA_UDP_SESSION_TIMEOUT` — inactive UDP session timeout, default
+  `30s`.
 
-Run the dedicated/TShock server on `127.0.0.1:7778`, then point Terraria
-clients at the proxy machine's LAN address on port `7777`.
+Run the dedicated/TShock server with UDP enabled on `127.0.0.1:7778`, then
+point Terraria clients at the proxy machine's LAN address on UDP port `7777`.
 
 Useful options:
 
-* `-listen :7777` — TCP address exposed to clients.
-* `-upstream host:port` — required upstream server.
+* `-listen :7777` — UDP address exposed to clients.
+* `-upstream host:port` — required UDP upstream server.
 * `-advertise-ip 192.168.1.10` — address placed in the beacon; useful on
   machines with several network adapters.
 * `-discovery=false` — disable the UDP beacon.
 * `-discovery-port 8888` — Terraria console LAN discovery UDP port.
 * `-discovery-interval 1s` — beacon period.
-* `-pcap` — capture proxied TCP payloads and UDP discovery packets.
+* `-udp-session-timeout 30s` — expire inactive UDP client sessions.
+* `-pcap` — capture proxied UDP payloads and UDP discovery packets.
 * `-pcap-file path.pcap` — set the capture output path.
 
 ## Packet capture
@@ -97,8 +116,8 @@ Without `PCAP_FILE`, dumps are saved in the `dump` directory. The directory is
 created automatically.
 
 The file is written in classic pcap format when the application stops. It
-contains the TCP payloads observed by the proxy in both directions and the UDP
-Terraria LAN discovery beacons. The TCP/UDP headers are reconstructed from the
+contains the UDP payloads observed by the proxy in both directions and the UDP
+Terraria LAN discovery beacons. The UDP headers are reconstructed from the
 proxy endpoints, so this is an application-level capture rather than a raw
 NIC capture. Use Wireshark or `tcpdump -r` to inspect it.
 

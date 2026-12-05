@@ -2,7 +2,10 @@ package main
 
 import (
 	"bytes"
+	"context"
+	"net"
 	"testing"
+	"time"
 )
 
 func TestPortFromAddress(t *testing.T) {
@@ -47,4 +50,80 @@ func TestWithDefaultPort(t *testing.T) {
 	if got := withDefaultPort("terraria.example:7788", "7777"); got != "terraria.example:7788" {
 		t.Fatalf("withDefaultPort() changed explicit port to %q", got)
 	}
+}
+
+func TestUDPProxyForwardsDatagrams(t *testing.T) {
+	upstream, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer upstream.Close()
+
+	proxyProbe, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	proxyAddr := proxyProbe.LocalAddr().(*net.UDPAddr)
+	_ = proxyProbe.Close()
+
+	echoDone := make(chan struct{})
+	go func() {
+		defer close(echoDone)
+		buffer := make([]byte, 64)
+		read, client, readErr := upstream.ReadFromUDP(buffer)
+		if readErr == nil {
+			_, _ = upstream.WriteToUDP(buffer[:read], client)
+		}
+	}()
+
+	ctx, cancel := context.WithCancel(context.Background())
+	proxyDone := make(chan error, 1)
+	go func() {
+		proxyDone <- udpProxy(ctx, proxyAddr, upstream.LocalAddr().String(), time.Second, nil)
+	}()
+
+	client, err := net.DialUDP("udp4", nil, proxyAddr)
+	if err != nil {
+		cancel()
+		t.Fatal(err)
+	}
+	defer client.Close()
+
+	deadline := time.Now().Add(2 * time.Second)
+	response := make([]byte, 64)
+	var read int
+	for {
+		if _, err := client.Write([]byte("ping")); err != nil {
+			cancel()
+			t.Fatal(err)
+		}
+		readDeadline := time.Now().Add(100 * time.Millisecond)
+		if readDeadline.After(deadline) {
+			readDeadline = deadline
+		}
+		_ = client.SetReadDeadline(readDeadline)
+		read, err = client.Read(response)
+		if err == nil {
+			break
+		}
+		if netErr, ok := err.(net.Error); !ok || !netErr.Timeout() || time.Now().After(deadline) {
+			cancel()
+			t.Fatal(err)
+		}
+	}
+	if !bytes.Equal(response[:read], []byte("ping")) {
+		cancel()
+		t.Fatalf("UDP proxy response = %q; want %q", response[:read], "ping")
+	}
+
+	cancel()
+	select {
+	case err := <-proxyDone:
+		if err != context.Canceled {
+			t.Fatalf("udpProxy() = %v; want context.Canceled", err)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("udpProxy did not stop after context cancellation")
+	}
+	<-echoDone
 }
