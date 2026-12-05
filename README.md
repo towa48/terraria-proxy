@@ -1,5 +1,7 @@
 # Terraria UDP reverse proxy
 
+[![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](LICENSE)
+
 This is a UDP-only reverse proxy for Terraria console clients. It accepts
 Terraria UDP datagrams on one address and forwards them unchanged to an
 upstream Terraria/TShock UDP server. Each client endpoint receives its own
@@ -143,6 +145,10 @@ Clean Go build, test, and module caches:
 ```powershell
 make clear
 ```
+
+## License
+
+This project is licensed under the [MIT License](LICENSE).
 
 The Makefile requires GNU Make and Go to be available in `PATH`. On Windows,
 the same commands can be run directly with `go mod download`, `go test
