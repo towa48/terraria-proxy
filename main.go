@@ -109,6 +109,8 @@ func withDefaultPort(address, defaultPort string) string {
 	return net.JoinHostPort(address, defaultPort)
 }
 
+const defaultPlayerCount = 0
+
 func buildPayload(name string, port int) []byte {
 	const maxNameLength = 255
 	if len(name) > maxNameLength {
@@ -120,10 +122,8 @@ func buildPayload(name string, port int) []byte {
 	payload = append(payload, byte(len(name)))
 	payload = append(payload, name...)
 
-	const host = "TerrariaProxy"
-	payload = append(payload, byte(len(host)))
-	payload = append(payload, host...)
-	payload = append(payload, 'h', 0x10, 0x01, 0x00, 0x00, 0x00, 0x00, 0x08, 0x00, 0x00)
+	payload = append(payload, 0x00)
+	payload = append(payload, 'h', 0x10, 0x01, 0x00, 0x00, 0x00, 0x00, 0xFF, byte(defaultPlayerCount), 0x01)
 	return payload
 }
 
