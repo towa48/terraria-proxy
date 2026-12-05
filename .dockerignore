@@ -1,0 +1,21 @@
+# Folders
+.git
+.github
+dump
+
+# ENV
+.env
+.env.example
+
+# Debug
+*.pcap
+*.pcapng
+
+# Output
+*.exe
+terraria-proxy
+
+# Docker specific
+Dockerfile
+docker-compose.yml
+LICENSE

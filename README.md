@@ -1,6 +1,7 @@
 # Terraria UDP reverse proxy
 
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](LICENSE)
+[![Build and publish Docker image](https://github.com/towa48/terraria-proxy/actions/workflows/docker-publish.yml/badge.svg)](https://github.com/towa48/terraria-proxy/actions/workflows/docker-publish.yml)
 
 This is a UDP-only reverse proxy for Terraria console clients. It accepts
 Terraria UDP datagrams on one address and forwards them unchanged to an
@@ -145,6 +146,41 @@ Clean Go build, test, and module caches:
 ```powershell
 make clear
 ```
+
+## Docker
+
+The repository includes a multi-stage [Dockerfile](Dockerfile) that builds a
+static Linux binary and runs it as an unprivileged user on Alpine Linux.
+`docker-compose.yml` publishes the gameplay and discovery UDP ports:
+
+* `7777/udp` — Terraria crossplay traffic;
+* `8888/udp` — Terraria LAN discovery.
+
+The Compose configuration requires a local `.env` file. Create it from the
+tracked example and set the upstream server and the LAN address that consoles
+can reach:
+
+```powershell
+# Edit upstream variable in compose file and then run
+docker compose up -d --build
+```
+
+The image is published automatically to
+[`ghcr.io/towa48/terraria-proxy`](https://github.com/towa48/terraria-proxy/pkgs/container/terraria-proxy)
+by [`.github/workflows/docker-publish.yml`](.github/workflows/docker-publish.yml)
+on pushes to `main` and version tags. Each release is published for both
+`linux/amd64` and `linux/arm64`. To use the published image without a local
+build:
+
+```powershell
+docker compose pull
+docker compose up -d
+```
+
+On Docker Desktop for Windows or macOS, UDP broadcast may not cross the
+container network to the physical LAN. If the console does not see the
+server, run the proxy directly on the host or use a host-network configuration
+supported by the target Docker environment.
 
 ## License
 

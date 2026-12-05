@@ -1,0 +1,21 @@
+services:
+  terraria-proxy:
+    image: ghcr.io/towa48/terraria-proxy:latest
+    build:
+      context: .
+    env_file:
+      - .env
+    ports:
+      - "7777:7777/udp"
+      - "8888:8888/udp"
+    environment:
+      - TERRARIA_UPSTREAM=terraria.local:7777
+      - TERRARIA_NAME=My Terraria Server
+    restart: unless-stopped
+    read_only: true
+    tmpfs:
+      - /tmp
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL

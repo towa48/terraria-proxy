@@ -1,6 +1,13 @@
+# Folders
+dump
+
+# ENV
 .env
-*.exe
+
+# Debug
 *.pcap
 *.pcapng
-dump/
+
+# Output
+*.exe
 terraria-proxy
