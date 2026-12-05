@@ -168,7 +168,7 @@ docker compose up -d --build
 The image is published automatically to
 [`ghcr.io/towa48/terraria-proxy`](https://github.com/towa48/terraria-proxy/pkgs/container/terraria-proxy)
 by [`.github/workflows/docker-publish.yml`](.github/workflows/docker-publish.yml)
-on pushes to `main` and version tags. Each release is published for both
+on pushes to `master` and version tags. Each release is published for both
 `linux/amd64` and `linux/arm64`. To use the published image without a local
 build:
 
