@@ -2,13 +2,15 @@
 
 <p><strong style="color: red;">Work In Progress</strong></p>
 
-[![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](LICENSE)
+[![License: GPLv3](https://img.shields.io/badge/License-GPLv3-blue.svg)](LICENSE)
 [![Build and publish Docker image](https://github.com/towa48/terraria-proxy/actions/workflows/docker-publish.yml/badge.svg)](https://github.com/towa48/terraria-proxy/actions/workflows/docker-publish.yml)
 
-This is a UDP-only reverse proxy for Terraria console clients. It accepts
-Terraria UDP datagrams on one address and forwards them unchanged to an
-upstream Terraria/TShock UDP server. Each client endpoint receives its own
-upstream UDP session, so replies are routed back to the correct console.
+This project is a work in progress. It contains a UDP reverse proxy for
+Terraria console clients and an experimental Go protocol layer intended to
+bridge Terraria 1.4.6 crossplay UDP traffic to a TShock TCP server.
+
+The protocol bridge is not complete yet. The current proxy forwards UDP
+datagrams unchanged and therefore requires a UDP-capable upstream server.
 
 ## Protocol details
 
@@ -16,6 +18,32 @@ The console capture used for this project contains gameplay traffic on UDP
 port `7777`. The proxy therefore uses UDP `7777` for gameplay and UDP `8888`
 for LAN discovery. The PC version does not need a LAN server-browser packet,
 but the Switch/Xbox/PlayStation LAN mode expects Terraria's binary LAN beacon.
+
+## UDP-to-TCP protocol adapter
+
+The `upcoming` branch of
+[Open-Terraria-API](https://github.com/SignatureBeef/Open-Terraria-API/tree/upcoming)
+is used as the reference for the Terraria 3.3.18/1.4.6-era API work. The
+protocol implementation is being recreated in Go under a separate file
+without copying the C# namespace or runtime implementation.
+
+The initial framing layer is in
+[terraria_protocol.go](terraria_protocol.go). It contains the OTAPI-inspired
+`PacketWriter`, Terraria TCP stream framing, and an opaque UDP datagram type.
+The UDP type deliberately does not assign unverified meanings to capture
+bytes; handshake and reliability translation will be added only after the
+crossplay transport is decoded.
+
+The adapter must translate the crossplay UDP transport, including its session
+state, sequencing, reliability, fragmentation, and packet framing, into the
+Terraria TCP stream expected by TShock. A raw UDP-to-TCP byte relay is not
+valid. Until this work is complete, use a Terraria 1.4.6 UDP-capable upstream
+server with the existing relay.
+
+Current TShock compatibility is not guaranteed. TShock's existing TCP
+compatibility work does not provide the UDP crossplay transport; this project
+must reverse-engineer that transport from captures before it can connect a
+console directly to a TCP-only TShock server.
 
 ## Terraria 1.4.6 crossplay sockets
 
@@ -85,8 +113,9 @@ Supported variables:
 * `TERRARIA_UDP_SESSION_TIMEOUT` — inactive UDP session timeout, default
   `30s`.
 
-Run the dedicated/TShock server with UDP enabled on `127.0.0.1:7778`, then
-point Terraria clients at the proxy machine's LAN address on UDP port `7777`.
+Run a UDP-capable dedicated server on `127.0.0.1:7778`, then point Terraria
+clients at the proxy machine's LAN address on UDP port `7777`. A TCP-only
+TShock server is not supported by the current relay.
 
 Useful options:
 
@@ -186,7 +215,7 @@ supported by the target Docker environment.
 
 ## License
 
-This project is licensed under the [MIT License](LICENSE).
+This project is licensed under the [GNU General Public License v3.0](LICENSE).
 
 The Makefile requires GNU Make and Go to be available in `PATH`. On Windows,
 the same commands can be run directly with `go mod download`, `go test

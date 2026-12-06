@@ -52,6 +52,53 @@ func TestWithDefaultPort(t *testing.T) {
 	}
 }
 
+func TestTerrariaTCPFramerHandlesPartialAndMultiplePackets(t *testing.T) {
+	first, err := EncodeTCPPacket(3, []byte{0x10, 0x20})
+	if err != nil {
+		t.Fatal(err)
+	}
+	second, err := EncodeTCPPacket(4, []byte{0x30})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	var framer TCPFramer
+	packets, err := framer.Feed(append(first[:2], first[2:4]...))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(packets) != 0 || framer.BufferedBytes() != 4 {
+		t.Fatalf("partial feed returned %d packets with %d buffered bytes", len(packets), framer.BufferedBytes())
+	}
+
+	chunk := append(append([]byte{}, first[4:]...), second...)
+	packets, err = framer.Feed(chunk)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(packets) != 2 {
+		t.Fatalf("framer returned %d packets; want 2", len(packets))
+	}
+	if packets[0].MessageID != 3 || !bytes.Equal(packets[0].Payload, []byte{0x10, 0x20}) {
+		t.Fatalf("first packet = %#v", packets[0])
+	}
+	if packets[1].MessageID != 4 || !bytes.Equal(packets[1].Payload, []byte{0x30}) {
+		t.Fatalf("second packet = %#v", packets[1])
+	}
+}
+
+func TestDecodeUDPDatagramCopiesPayload(t *testing.T) {
+	input := []byte{0x20, 0x10, 0x00}
+	datagram, err := DecodeUDPDatagram(input)
+	if err != nil {
+		t.Fatal(err)
+	}
+	input[0] = 0xff
+	if !bytes.Equal(datagram.Data, []byte{0x20, 0x10, 0x00}) {
+		t.Fatalf("datagram payload changed after input reuse: %x", datagram.Data)
+	}
+}
+
 func TestUDPProxyForwardsDatagrams(t *testing.T) {
 	upstream, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)})
 	if err != nil {
