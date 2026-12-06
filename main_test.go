@@ -3,6 +3,7 @@ package main
 import (
 	"bytes"
 	"context"
+	"encoding/binary"
 	"net"
 	"testing"
 	"time"
@@ -99,12 +100,62 @@ func TestDecodeUDPDatagramCopiesPayload(t *testing.T) {
 	}
 }
 
-func TestUDPProxyForwardsDatagrams(t *testing.T) {
-	upstream, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)})
+func TestReliableUDPReceiverReordersAndDeduplicates(t *testing.T) {
+	packet := func(messageID byte, sequence uint16, payload byte) []byte {
+		data := make([]byte, 8)
+		data[0] = messageID
+		copy(data[1:5], []byte{0xfa, 0x4b, 0x70, 0x16})
+		binary.LittleEndian.PutUint16(data[5:7], sequence)
+		data[7] = payload
+		return data
+	}
+
+	var receiver ReliableUDPReceiver
+	ready, status, err := receiver.Push(packet(reliableUDPMessageID, 10, 'b'))
+	if err != nil || status != SequenceInOrder || len(ready) != 1 || ready[0].Payload[0] != 'b' {
+		t.Fatalf("first packet = ready=%#v status=%v err=%v", ready, status, err)
+	}
+
+	ready, status, err = receiver.Push(packet(reliableUDPMessageID, 12, 'd'))
+	if err != nil || status != SequenceOutOfOrder || len(ready) != 0 {
+		t.Fatalf("out-of-order packet = ready=%#v status=%v err=%v", ready, status, err)
+	}
+
+	ready, status, err = receiver.Push(packet(reliableUDPStateID, 11, 'c'))
+	if err != nil || status != SequenceInOrder || len(ready) != 2 {
+		t.Fatalf("gap completion = ready=%#v status=%v err=%v", ready, status, err)
+	}
+	if ready[0].Payload[0] != 'c' || ready[1].Payload[0] != 'd' {
+		t.Fatalf("reordered payloads = %q, %q", ready[0].Payload, ready[1].Payload)
+	}
+
+	ready, status, err = receiver.Push(packet(reliableUDPStateID, 11, 'c'))
+	if err != nil || status != SequenceDuplicate || len(ready) != 0 {
+		t.Fatalf("duplicate packet = ready=%#v status=%v err=%v", ready, status, err)
+	}
+}
+
+func TestUDPTCPProxyForwardsPackets(t *testing.T) {
+	upstream, err := net.ListenTCP("tcp4", &net.TCPAddr{IP: net.IPv4(127, 0, 0, 1)})
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer upstream.Close()
+
+	echoDone := make(chan struct{})
+	go func() {
+		defer close(echoDone)
+		connection, acceptErr := upstream.AcceptTCP()
+		if acceptErr != nil {
+			return
+		}
+		defer connection.Close()
+		buffer := make([]byte, 64)
+		read, readErr := connection.Read(buffer)
+		if readErr == nil {
+			_, _ = connection.Write(buffer[:read])
+		}
+	}()
 
 	proxyProbe, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)})
 	if err != nil {
@@ -113,20 +164,10 @@ func TestUDPProxyForwardsDatagrams(t *testing.T) {
 	proxyAddr := proxyProbe.LocalAddr().(*net.UDPAddr)
 	_ = proxyProbe.Close()
 
-	echoDone := make(chan struct{})
-	go func() {
-		defer close(echoDone)
-		buffer := make([]byte, 64)
-		read, client, readErr := upstream.ReadFromUDP(buffer)
-		if readErr == nil {
-			_, _ = upstream.WriteToUDP(buffer[:read], client)
-		}
-	}()
-
 	ctx, cancel := context.WithCancel(context.Background())
 	proxyDone := make(chan error, 1)
 	go func() {
-		proxyDone <- udpProxy(ctx, proxyAddr, upstream.LocalAddr().String(), time.Second, nil)
+		proxyDone <- udpTCPProxy(ctx, proxyAddr, upstream.Addr().String(), time.Second, nil)
 	}()
 
 	client, err := net.DialUDP("udp4", nil, proxyAddr)
@@ -140,7 +181,7 @@ func TestUDPProxyForwardsDatagrams(t *testing.T) {
 	response := make([]byte, 64)
 	var read int
 	for {
-		if _, err := client.Write([]byte("ping")); err != nil {
+		if _, err := client.Write([]byte{3, 'p', 'i', 'n', 'g'}); err != nil {
 			cancel()
 			t.Fatal(err)
 		}
@@ -158,19 +199,19 @@ func TestUDPProxyForwardsDatagrams(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	if !bytes.Equal(response[:read], []byte("ping")) {
+	if !bytes.Equal(response[:read], []byte{3, 'p', 'i', 'n', 'g'}) {
 		cancel()
-		t.Fatalf("UDP proxy response = %q; want %q", response[:read], "ping")
+		t.Fatalf("UDP proxy response = %q; want %q", response[:read], []byte{3, 'p', 'i', 'n', 'g'})
 	}
 
 	cancel()
 	select {
 	case err := <-proxyDone:
 		if err != context.Canceled {
-			t.Fatalf("udpProxy() = %v; want context.Canceled", err)
+			t.Fatalf("udpTCPProxy() = %v; want context.Canceled", err)
 		}
 	case <-time.After(2 * time.Second):
-		t.Fatal("udpProxy did not stop after context cancellation")
+		t.Fatal("udpTCPProxy did not stop after context cancellation")
 	}
 	<-echoDone
 }

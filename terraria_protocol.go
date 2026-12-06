@@ -27,12 +27,17 @@ const (
 	terrariaTCPHeaderSize = 2
 	terrariaTCPPacketSize = terrariaTCPHeaderSize + 1
 	terrariaTCPMaxFrame   = 1<<16 - 1
+	reliableUDPMessageID  = 0x80
+	reliableUDPStateID    = 0x81
+	reliableUDPHeaderSize = 7
 )
 
 var (
-	errTerrariaTCPFrameTooSmall = errors.New("terraria TCP frame length is smaller than the packet header")
-	errTerrariaTCPFrameTooLarge = errors.New("terraria TCP frame length exceeds the protocol limit")
-	errTerrariaEmptyDatagram    = errors.New("terraria datagram is empty")
+	errTerrariaTCPFrameTooSmall  = errors.New("terraria TCP frame length is smaller than the packet header")
+	errTerrariaTCPFrameTooLarge  = errors.New("terraria TCP frame length exceeds the protocol limit")
+	errTerrariaEmptyDatagram     = errors.New("terraria datagram is empty")
+	errReliableUDPHeaderTooSmall = errors.New("reliable UDP header is truncated")
+	errReliableUDPMessageType    = errors.New("unsupported reliable UDP message type")
 )
 
 // PacketWriter is the Go equivalent of OTAPI.PacketWriter's packet payload
@@ -98,6 +103,125 @@ func DecodeUDPDatagram(data []byte) (UDPDatagram, error) {
 		return UDPDatagram{}, errTerrariaEmptyDatagram
 	}
 	return UDPDatagram{Data: bytes.Clone(data)}, nil
+}
+
+// TCPFrame converts the datagram's first byte to a Terraria TCP message ID.
+// This is the provisional bridge mapping; the native crossplay UDP transport
+// has additional session fields that are not decoded yet.
+func (d UDPDatagram) TCPFrame() ([]byte, error) {
+	if len(d.Data) == 0 {
+		return nil, errTerrariaEmptyDatagram
+	}
+	return EncodeTCPPacket(d.Data[0], d.Data[1:])
+}
+
+// UDPFromTCPPacket converts a framed Terraria packet back to one UDP
+// datagram using the provisional message-ID-plus-payload mapping.
+func UDPFromTCPPacket(packet TCPPacket) UDPDatagram {
+	data := make([]byte, 1+len(packet.Payload))
+	data[0] = packet.MessageID
+	copy(data[1:], packet.Payload)
+	return UDPDatagram{Data: data}
+}
+
+// ReliableUDPHeader is the sequence-bearing header observed in 0x80 UDP
+// datagrams. The meaning of the remaining control message types is not
+// assumed here because a single capture cannot establish their wire format.
+type ReliableUDPHeader struct {
+	MessageID    byte
+	ConnectionID [4]byte
+	Sequence     uint16
+	Payload      []byte
+	Raw          []byte
+}
+
+// ParseReliableUDP extracts the fields common to the observed 0x80 datagrams.
+func ParseReliableUDP(data []byte) (ReliableUDPHeader, error) {
+	if len(data) < reliableUDPHeaderSize {
+		return ReliableUDPHeader{}, errReliableUDPHeaderTooSmall
+	}
+	if data[0] != reliableUDPMessageID && data[0] != reliableUDPStateID {
+		return ReliableUDPHeader{}, fmt.Errorf("%w: 0x%02x", errReliableUDPMessageType, data[0])
+	}
+	var connectionID [4]byte
+	copy(connectionID[:], data[1:5])
+	return ReliableUDPHeader{
+		MessageID:    data[0],
+		ConnectionID: connectionID,
+		Sequence:     binary.LittleEndian.Uint16(data[5:7]),
+		Payload:      bytes.Clone(data[7:]),
+		Raw:          bytes.Clone(data),
+	}, nil
+}
+
+// SequenceStatus describes how a sequence-bearing UDP datagram was received.
+type SequenceStatus uint8
+
+const (
+	SequenceInOrder SequenceStatus = iota
+	SequenceOutOfOrder
+	SequenceDuplicate
+)
+
+// ReliableUDPReceiver reorders 0x80 datagrams and removes duplicates. It uses
+// uint16 serial-number arithmetic so sequence wraparound is handled.
+type ReliableUDPReceiver struct {
+	next    uint16
+	started bool
+	pending map[uint16]ReliableUDPHeader
+}
+
+// Push adds one datagram and returns newly contiguous packets in sequence
+// order. Duplicate packets return no packets and do not replace buffered data.
+func (r *ReliableUDPReceiver) Push(data []byte) ([]ReliableUDPHeader, SequenceStatus, error) {
+	packet, err := ParseReliableUDP(data)
+	if err != nil {
+		return nil, SequenceDuplicate, err
+	}
+	if r.pending == nil {
+		r.pending = make(map[uint16]ReliableUDPHeader)
+	}
+	if !r.started {
+		r.started = true
+		r.next = packet.Sequence
+	}
+	if packet.Sequence != r.next && !sequenceAhead(packet.Sequence, r.next) {
+		return nil, SequenceDuplicate, nil
+	}
+	if _, exists := r.pending[packet.Sequence]; exists {
+		return nil, SequenceDuplicate, nil
+	}
+
+	status := SequenceOutOfOrder
+	if packet.Sequence == r.next {
+		status = SequenceInOrder
+	}
+	r.pending[packet.Sequence] = packet
+
+	var ready []ReliableUDPHeader
+	for {
+		packet, exists := r.pending[r.next]
+		if !exists {
+			break
+		}
+		ready = append(ready, packet)
+		delete(r.pending, r.next)
+		r.next++
+	}
+	return ready, status, nil
+}
+
+// NextSequence returns the next sequence number not delivered to the caller.
+func (r *ReliableUDPReceiver) NextSequence() (uint16, bool) {
+	return r.next, r.started
+}
+
+func sequenceAhead(sequence, reference uint16) bool {
+	return sequence != reference && int16(sequence-reference) > 0
+}
+
+func isReliableUDPMessage(messageID byte) bool {
+	return messageID == reliableUDPMessageID || messageID == reliableUDPStateID
 }
 
 // EncodeTCPPacket creates a Terraria TCP frame with a two-byte little-endian

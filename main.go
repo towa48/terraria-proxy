@@ -323,7 +323,7 @@ func main() {
 
 	var (
 		listen        = flag.String("listen", envString("TERRARIA_LISTEN", ":7777"), "UDP address exposed to Terraria clients")
-		upstream      = flag.String("upstream", envString("TERRARIA_UPSTREAM", ""), "UDP Terraria server address, for example 127.0.0.1:7778")
+		upstream      = flag.String("upstream", envString("TERRARIA_UPSTREAM", ""), "TCP Terraria server address, for example 127.0.0.1:7778")
 		name          = flag.String("name", envString("TERRARIA_NAME", "Terraria server"), "name used in LAN advertisements")
 		advertiseIP   = flag.String("advertise-ip", envString("TERRARIA_ADVERTISE_IP", ""), "IPv4 address included in advertisements; detected when empty")
 		discovery     = flag.Bool("discovery", envBool("TERRARIA_DISCOVERY", true), "send the proxy's documented UDP LAN beacon")
@@ -397,42 +397,43 @@ func main() {
 	wg.Add(1)
 	go func() {
 		defer wg.Done()
-		if err := udpProxy(ctx, listenAddr, *upstream, *sessionTTL, dump); err != nil && !errors.Is(err, context.Canceled) {
-			log.Printf("UDP proxy stopped: %v", err)
+		if err := udpTCPProxy(ctx, listenAddr, *upstream, *sessionTTL, dump); err != nil && !errors.Is(err, context.Canceled) {
+			log.Printf("UDP-to-TCP proxy stopped: %v", err)
 		}
 	}()
 
-	log.Printf("UDP proxy listening on %s, forwarding to %s", listenAddr, *upstream)
+	log.Printf("UDP-to-TCP proxy listening on %s, forwarding TCP to %s", listenAddr, *upstream)
 	<-ctx.Done()
 	wg.Wait()
 }
 
-type udpSession struct {
+type tcpSession struct {
 	mu       sync.Mutex
 	client   *net.UDPAddr
-	upstream *net.UDPConn
+	upstream net.Conn
 	lastSeen time.Time
+	receiver ReliableUDPReceiver
 }
 
-func (s *udpSession) touch() {
+func (s *tcpSession) touch() {
 	s.mu.Lock()
 	s.lastSeen = time.Now()
 	s.mu.Unlock()
 }
 
-func (s *udpSession) expired(now time.Time, idleTimeout time.Duration) bool {
+func (s *tcpSession) expired(now time.Time, idleTimeout time.Duration) bool {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	return now.Sub(s.lastSeen) > idleTimeout
 }
 
-func udpProxy(ctx context.Context, listenAddr *net.UDPAddr, upstream string, idleTimeout time.Duration, dump *pcapDump) error {
+func udpTCPProxy(ctx context.Context, listenAddr *net.UDPAddr, upstream string, idleTimeout time.Duration, dump *pcapDump) error {
 	if idleTimeout <= 0 {
 		return errors.New("UDP session timeout must be positive")
 	}
-	upstreamAddr, err := net.ResolveUDPAddr("udp4", upstream)
+	upstreamAddr, err := net.ResolveTCPAddr("tcp4", upstream)
 	if err != nil {
-		return fmt.Errorf("resolve UDP upstream %q: %w", upstream, err)
+		return fmt.Errorf("resolve TCP upstream %q: %w", upstream, err)
 	}
 
 	listener, err := net.ListenUDP("udp4", listenAddr)
@@ -441,11 +442,11 @@ func udpProxy(ctx context.Context, listenAddr *net.UDPAddr, upstream string, idl
 	}
 	defer listener.Close()
 
-	sessions := make(map[string]*udpSession)
+	sessions := make(map[string]*tcpSession)
 	defer func() {
 		for key, session := range sessions {
 			if err := session.upstream.Close(); err != nil {
-				log.Printf("close UDP session %s: %v", key, err)
+				log.Printf("close TCP session %s: %v", key, err)
 			}
 		}
 	}()
@@ -468,33 +469,61 @@ func udpProxy(ctx context.Context, listenAddr *net.UDPAddr, upstream string, idl
 		key := client.String()
 		session, ok := sessions[key]
 		if !ok {
-			upstreamConn, dialErr := net.DialUDP("udp4", nil, upstreamAddr)
+			upstreamConn, dialErr := net.DialTCP("tcp4", nil, upstreamAddr)
 			if dialErr != nil {
-				log.Printf("connect UDP upstream for %s: %v", client, dialErr)
+				log.Printf("connect TCP upstream for %s: %v", client, dialErr)
 				continue
 			}
-			session = &udpSession{client: client, upstream: upstreamConn, lastSeen: time.Now()}
+			session = &tcpSession{client: client, upstream: upstreamConn, lastSeen: time.Now()}
 			sessions[key] = session
 			log.Printf("UDP client connected from %s to %s", client, listenAddr)
-			go forwardUDPPackets(ctx, listener, session, idleTimeout, dump)
+			go forwardTCPPackets(ctx, listener, session, idleTimeout)
 		}
 		session.touch()
-		if _, err := session.upstream.Write(buffer[:read]); err != nil {
-			log.Printf("forward UDP packet from %s: %v", client, err)
-			delete(sessions, key)
-			_ = session.upstream.Close()
-			continue
+		datagrams := [][]byte{buffer[:read]}
+		if read >= 1 && isReliableUDPMessage(buffer[0]) {
+			ready, status, sequenceErr := session.receiver.Push(buffer[:read])
+			if sequenceErr != nil {
+				log.Printf("decode reliable UDP packet from %s: %v", client, sequenceErr)
+				continue
+			}
+			if status == SequenceDuplicate || len(ready) == 0 {
+				continue
+			}
+			datagrams = make([][]byte, 0, len(ready))
+			for _, packet := range ready {
+				datagrams = append(datagrams, packet.Raw)
+			}
+		}
+		for _, data := range datagrams {
+			datagram, decodeErr := DecodeUDPDatagram(data)
+			if decodeErr != nil {
+				log.Printf("decode UDP packet from %s: %v", client, decodeErr)
+				continue
+			}
+			frame, encodeErr := datagram.TCPFrame()
+			if encodeErr != nil {
+				log.Printf("encode TCP packet from %s: %v", client, encodeErr)
+				continue
+			}
+			if _, err := session.upstream.Write(frame); err != nil {
+				log.Printf("forward TCP packet from %s: %v", client, err)
+				delete(sessions, key)
+				_ = session.upstream.Close()
+				break
+			}
 		}
 		if dump != nil {
-			if err := dump.recordUDP(client, session.upstream.LocalAddr(), buffer[:read]); err != nil {
+			if err := dump.recordUDP(client, listener.LocalAddr(), buffer[:read]); err != nil {
 				log.Printf("write UDP pcap record: %v", err)
 			}
 		}
 	}
 }
 
-func forwardUDPPackets(ctx context.Context, listener *net.UDPConn, session *udpSession, idleTimeout time.Duration, dump *pcapDump) {
+func forwardTCPPackets(ctx context.Context, listener *net.UDPConn, session *tcpSession, idleTimeout time.Duration) {
 	buffer := make([]byte, 64*1024)
+	var framer TCPFramer
 	for {
 		_ = session.upstream.SetReadDeadline(time.Now().Add(time.Second))
 		read, err := session.upstream.Read(buffer)
@@ -508,23 +537,26 @@ func forwardUDPPackets(ctx context.Context, listener *net.UDPConn, session *udpS
 				}
 				continue
 			}
-			log.Printf("read UDP upstream for %s: %v", session.client, err)
+			log.Printf("read TCP upstream for %s: %v", session.client, err)
 			return
 		}
-		if _, err := listener.WriteToUDP(buffer[:read], session.client); err != nil {
-			log.Printf("forward UDP packet to %s: %v", session.client, err)
+		packets, frameErr := framer.Feed(buffer[:read])
+		if frameErr != nil {
+			log.Printf("decode TCP upstream for %s: %v", session.client, frameErr)
 			return
 		}
 		session.touch()
-		if dump != nil {
-			if err := dump.recordUDP(session.upstream.LocalAddr(), session.client, buffer[:read]); err != nil {
-				log.Printf("write UDP pcap record: %v", err)
+		for _, packet := range packets {
+			datagram := UDPFromTCPPacket(packet)
+			if _, err := listener.WriteToUDP(datagram.Data, session.client); err != nil {
+				log.Printf("forward UDP packet to %s: %v", session.client, err)
+				return
 			}
 		}
 	}
 }
 
-func removeExpiredUDPSessions(sessions map[string]*udpSession, idleTimeout time.Duration) {
+func removeExpiredUDPSessions(sessions map[string]*tcpSession, idleTimeout time.Duration) {
 	now := time.Now()
 	for key, session := range sessions {
 		if !session.expired(now, idleTimeout) {
