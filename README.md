@@ -1,5 +1,7 @@
 # Terraria UDP reverse proxy
 
+<p><strong style="color: red;">Work In Progress</strong></p>
+
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](LICENSE)
 [![Build and publish Docker image](https://github.com/towa48/terraria-proxy/actions/workflows/docker-publish.yml/badge.svg)](https://github.com/towa48/terraria-proxy/actions/workflows/docker-publish.yml)
 
